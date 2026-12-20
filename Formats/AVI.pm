@@ -4,6 +4,7 @@ package Plugins::PlayAVI::Formats::AVI;
 # audio properties and the tags are read with ffprobe. The file is handled as
 # audio: only its first audio stream is used, the video is ignored.
 # What the file does not contain is guessed from its name and its folder.
+# A Kodi NFO in the folder of the file comes before both (see _applyNfo).
 # An external album id is set from the Discogs release id so that different
 # releases of the same album / artist are not merged into one album.
 #
@@ -498,6 +499,9 @@ sub getTag {
         $tags->{$key} //= $guessed->{$key};
     }
 
+    # an NFO next to the file comes before everything else
+    $class->_applyNfo($tags, $file);
+
     if ($hasVideo && !$tags->{COVER_LENGTH} && !$tags->{COVER}) {
         my $cover = $class->_videoFrameCover($file, $secs);
 
@@ -655,6 +659,145 @@ sub _hasFolderArt {
     closedir $dh;
 
     return $found;
+}
+
+# ---------------------------------------------------------------------------
+# NFO (Kodi <musicvideo>) in the folder of the media file. Its tags have
+# priority over the tags of the file and over those guessed from the path.
+# Looked up in the folder of the file: <file name>.nfo, then movie.nfo.
+#   <title>                    -> TITLE
+#   <artist>                   -> ARTIST, ALBUMARTIST
+#   <album>                    -> ALBUM
+#   <track>                    -> TRACKNUM
+#   <disc>                     -> DISC
+#   <originalyear> (else <year>, else <premiered>) -> YEAR
+#   <genre> (repeatable)       -> GENRE
+#   <studio>                   -> LABEL
+#   <director>                 -> CONDUCTOR
+#   <tag> (repeatable)         -> COMMENT (joined with ", ")
+#   <uniqueid type="discogs">  -> ALBUM_EXTID
+#   <uniqueid type="musicbrainz"> -> MUSICBRAINZ_ALBUM_ID
+# Tags missing from the NFO keep the value of the file or of the path.
+# ---------------------------------------------------------------------------
+sub _findNfo {
+    my ($class, $file) = @_;
+
+    my ($base, $dir) = fileparse($file, qr/\.[^.\/]+$/);
+
+    for my $nfo ("$dir$base.nfo", "${dir}movie.nfo") {
+        return $nfo if -f $nfo && -r _;
+    }
+
+    return;
+}
+
+sub _xmlUnescape {
+    my ($s) = @_;
+
+    $s =~ s/&lt;/</g;
+    $s =~ s/&gt;/>/g;
+    $s =~ s/&quot;/"/g;
+    $s =~ s/&apos;/'/g;
+    $s =~ s/&#(\d+);/chr($1)/ge;
+    $s =~ s/&#x([0-9a-fA-F]+);/chr(hex($1))/ge;
+    $s =~ s/&amp;/&/g;
+
+    return $s;
+}
+
+# Minimal parser (no XML module in the LMS image): { tag => [values] }, plus
+# uniqueid => { type => value }.
+sub _parseNfo {
+    my ($class, $nfo) = @_;
+
+    open(my $fh, '<:encoding(UTF-8)', $nfo) or do {
+        $class->_log->warn($class->pluginName . ": cannot read $nfo: $!");
+        return;
+    };
+
+    my $xml = do { local $/; <$fh> };
+
+    close $fh;
+
+    return unless defined $xml && $xml =~ m{<(?:musicvideo|movie)\b[^>]*>(.*)</(?:musicvideo|movie)>}s;
+
+    my $body = $1;
+    my %nfo;
+
+    while ($body =~ m{<([a-z]+)((?:\s[^>]*)?)>(.*?)</\1>}gs) {
+        my ($name, $attrs, $value) = ($1, $2, $3);
+
+        $value =~ s/^\s+|\s+$//g;
+        $value = _xmlUnescape($value);
+
+        next unless length $value;
+
+        if ($name eq 'uniqueid') {
+            my ($type) = $attrs =~ /type="([^"]*)"/;
+            $nfo{uniqueid}{ lc($type // '') } = $value;
+        }
+        else {
+            push @{ $nfo{$name} }, $value;
+        }
+    }
+
+    return \%nfo;
+}
+
+sub _applyNfo {
+    my ($class, $tags, $file) = @_;
+
+    my $nfoFile = $class->_findNfo($file) or return;
+    my $nfo     = $class->_parseNfo($nfoFile) or return;
+
+    my $log = $class->_log;
+
+    main::DEBUGLOG && $log->is_debug && $log->debug($class->pluginName . ": tags from NFO $nfoFile");
+
+    my $first = sub { my $v = $nfo->{ $_[0] } or return; return $v->[0] };
+
+    my %set;
+
+    $set{TITLE}  = $first->('title');
+    $set{ARTIST} = $first->('artist');
+    $set{ALBUM}  = $first->('album');
+
+    if (my $artist = $first->('artist')) {
+        $set{ALBUMARTIST} = $artist;
+    }
+
+    if (defined(my $track = $first->('track'))) {
+        $set{TRACKNUM} = $track + 0 if $track =~ /^\d+$/ && $track > 0;
+    }
+
+    my $year = $first->('originalyear') // $first->('year');
+
+    if (!$year && (my $p = $first->('premiered'))) {
+        ($year) = $p =~ /^(\d{4})/;
+    }
+
+    $set{YEAR}      = $year if $year && $year =~ /^\d{4}$/;
+    $set{GENRE}     = [ @{ $nfo->{genre} } ] if $nfo->{genre};
+    $set{LABEL}     = $first->('studio');
+    $set{CONDUCTOR} = join(', ', @{ $nfo->{director} }) if $nfo->{director};
+    $set{COMMENT}   = join(', ', @{ $nfo->{tag} })      if $nfo->{tag};
+
+    my $ids = $nfo->{uniqueid} || {};
+
+    $set{ALBUM_EXTID}          = $ids->{discogs} // $ids->{''};
+    $set{MUSICBRAINZ_ALBUM_ID} = $ids->{musicbrainz};
+
+    # <disc>: disc number of the album the file belongs to (a CD-ROM part has the disc of its CD)
+    $set{DISC} = $first->('disc') + 0 if ($first->('disc') // '') =~ /^\d+$/ && $first->('disc') > 0;
+
+    for my $key (keys %set) {
+        $tags->{$key} = $set{$key} if defined $set{$key} && length $set{$key};
+    }
+
+    # With an external id (extid) set, Slim::Schema only matches albums with the same extid, so a
+    # file with an NFO would never join the CD album of its release: drop it when the NFO gives
+    # the MusicBrainz album id, which does the grouping.
+    delete $tags->{ALBUM_EXTID} if $set{MUSICBRAINZ_ALBUM_ID};
 }
 
 # ---------------------------------------------------------------------------
