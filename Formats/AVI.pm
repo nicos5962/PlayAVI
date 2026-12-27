@@ -5,8 +5,10 @@ package Plugins::PlayAVI::Formats::AVI;
 # audio: only its first audio stream is used, the video is ignored.
 # What the file does not contain is guessed from its name and its folder.
 # A Kodi NFO in the folder of the file comes before both (see _applyNfo).
-# An external album id is set from the Discogs release id so that different
-# releases of the same album / artist are not merged into one album.
+# An external album id "discogs:<release id>" (same form as the ALBUM_EXTID of
+# the cue sheets) is set from the Discogs release id, so that different releases
+# of the same album / artist are not merged into one album, and the videos of a
+# release join the CD tracks of the same release.
 #
 # The plugins for the other video containers are built on this class. They
 # override types, logCategory and pluginName, and where needed _contentType
@@ -19,7 +21,7 @@ use base qw(Slim::Formats);
 
 use Digest::MD5 qw(md5_hex);
 use Encode ();
-use File::Basename qw(fileparse);
+use File::Basename qw(fileparse dirname);
 use File::Spec;
 use JSON::XS qw(decode_json);
 
@@ -76,6 +78,15 @@ my @discTitleKeys  = (
 # Normalized names (upper case, letters and digits only) of the tags holding
 # the Discogs release id, in order of preference.
 my @extIdNames = qw(DISCOGSRELEASEID DISCOGSID DISCOGSRELEASE);
+
+# "discogs:<id>" for a bare Discogs release id; any other value is kept as it is
+sub _discogsExtId {
+    my ($value) = @_;
+
+    return unless defined $value && length $value;
+
+    return $value =~ /^\d+$/ ? "discogs:$value" : $value;
+}
 
 # Audio codecs without loss
 my $losslessCodec = qr/^(?:pcm_|flac$|alac$|ape$|tta$|wavpack$|truehd$|mlp$|shorten$|tak$)/;
@@ -153,7 +164,7 @@ sub _decode {
 #   ARTIST   <- "Artist - " prefix of the name, or the folder; "Various" for TV
 #   TRACKNUM <- "01 - ", "1.01. " prefix of the name, or the episode number
 #   DISC     <- "CD1" folder, or "1.01." prefix of the name
-#   ALBUM_EXTID <- "[r2502632]" in the folder name (Discogs release id)
+#   ALBUM_EXTID <- "[r2502632]" in the folder name: "discogs:2502632"
 #   YEAR     <- folder, concert date, or season of a recording
 #   COMMENT  <- information in brackets, or the recording date and time
 sub _guessTags {
@@ -191,7 +202,7 @@ sub _guessTags {
 
         push @ids, $1 while $folder =~ s/\s*\[\s*r(\d+)\s*\]//i;
 
-        $f{ALBUM_EXTID} = $ids[0] if @ids;
+        $f{ALBUM_EXTID} = _discogsExtId($ids[0]) if @ids;
 
         $folder =~ s/^\s+|\s+$//g;
     }
@@ -441,7 +452,8 @@ sub getTag {
     my $tags = {};
 
     # tags of the container, then those of the audio stream for what is missing
-    for my $source ($format->{tags}, $stream->{tags}) {
+    for my $item ([$format->{tags}, 0], [$stream->{tags}, 1]) {
+        my ($source, $fromStream) = @$item;
         next unless ref $source eq 'HASH';
 
         for my $key (keys %$source) {
@@ -449,7 +461,7 @@ sub getTag {
             next unless defined $value && !ref $value && length $value;
 
             # the title of an audio stream is often only its name ("Stereo"): not a track title
-            next if uc $key eq 'TITLE' && $source == $stream->{tags} && $value =~ $genericStreamTitle;
+            next if $fromStream && uc $key eq 'TITLE' && $value =~ $genericStreamTitle;
 
             $tags->{ uc $key } //= $value;
         }
@@ -503,7 +515,10 @@ sub getTag {
     $class->_applyNfo($tags, $file);
 
     if ($hasVideo && !$tags->{COVER_LENGTH} && !$tags->{COVER}) {
-        my $cover = $class->_videoFrameCover($file, $secs);
+        # no art in the folder: the cover of the parent folder (the CD rip of an
+        # enhanced CD whose clips sit in a sub-folder), else a frame of the video
+        my $cover = _hasFolderArt($file) ? undef
+                  : ($class->_parentCover($file) || $class->_videoFrameCover($file, $secs));
 
         $tags->{COVER} = $cover if $cover;
     }
@@ -625,6 +640,37 @@ sub _videoFrameCover {
     return $cache;
 }
 
+# cover.jpg / .jpeg / .png of the parent folder, or undef. Only "cover": an
+# artist folder often holds an artist picture as folder.jpg. Never above a
+# media folder of the library.
+sub _parentCover {
+    my ($class, $file) = @_;
+
+    my (undef, $dir) = fileparse($file);
+    $dir =~ s{/+$}{};
+
+    return if _isMediaDir($dir);
+
+    my $parent = dirname($dir);
+
+    return if !$parent || $parent eq $dir;
+
+    opendir my $dh, $parent or return;
+    my %files = map { lc($_) => $_ } grep { -f File::Spec->catfile($parent, $_) } readdir $dh;
+    closedir $dh;
+
+    for my $ext (qw(jpg jpeg png)) {
+        my $name = $files{"cover.$ext"} or next;
+        my $path = File::Spec->catfile($parent, $name);
+
+        main::DEBUGLOG && $class->_log->is_debug && $class->_log->debug($class->pluginName . ": $file -> parent cover $path");
+
+        return $path;
+    }
+
+    return;
+}
+
 sub _renderFrame {
     my ($class, $file, $seek) = @_;
 
@@ -674,8 +720,10 @@ sub _hasFolderArt {
 #   <genre> (repeatable)       -> GENRE
 #   <studio>                   -> LABEL
 #   <director>                 -> CONDUCTOR
-#   <tag> (repeatable)         -> COMMENT (joined with ", ")
-#   <uniqueid type="discogs">  -> ALBUM_EXTID
+#   <totaldiscs>               -> DISCC
+#   <songwriter>               -> COMPOSER
+#   <comment>                  -> COMMENT (else the <tag> values joined with ", ")
+#   <albumextid>               -> ALBUM_EXTID (else "discogs:" + <uniqueid type="discogs">)
 #   <uniqueid type="musicbrainz"> -> MUSICBRAINZ_ALBUM_ID
 # Tags missing from the NFO keep the value of the file or of the path.
 # ---------------------------------------------------------------------------
@@ -780,12 +828,15 @@ sub _applyNfo {
     $set{GENRE}     = [ @{ $nfo->{genre} } ] if $nfo->{genre};
     $set{LABEL}     = $first->('studio');
     $set{CONDUCTOR} = join(', ', @{ $nfo->{director} }) if $nfo->{director};
-    $set{COMMENT}   = join(', ', @{ $nfo->{tag} })      if $nfo->{tag};
+    $set{COMMENT}   = $first->('comment') // ($nfo->{tag} ? join(', ', @{ $nfo->{tag} }) : undef);
+    $set{COMPOSER}  = $first->('songwriter');
 
     my $ids = $nfo->{uniqueid} || {};
 
-    $set{ALBUM_EXTID}          = $ids->{discogs} // $ids->{''};
+    $set{ALBUM_EXTID}          = $first->('albumextid') // _discogsExtId($ids->{discogs}) // $ids->{''};
     $set{MUSICBRAINZ_ALBUM_ID} = $ids->{musicbrainz};
+
+    $set{DISCC} = $first->('totaldiscs') + 0 if ($first->('totaldiscs') // '') =~ /^\d+$/ && $first->('totaldiscs') > 0;
 
     # <disc>: disc number of the album the file belongs to (a CD-ROM part has the disc of its CD)
     $set{DISC} = $first->('disc') + 0 if ($first->('disc') // '') =~ /^\d+$/ && $first->('disc') > 0;
@@ -794,10 +845,12 @@ sub _applyNfo {
         $tags->{$key} = $set{$key} if defined $set{$key} && length $set{$key};
     }
 
-    # With an external id (extid) set, Slim::Schema only matches albums with the same extid, so a
-    # file with an NFO would never join the CD album of its release: drop it when the NFO gives
-    # the MusicBrainz album id, which does the grouping.
-    delete $tags->{ALBUM_EXTID} if $set{MUSICBRAINZ_ALBUM_ID};
+    # With an external id (extid) set, Slim::Schema only matches albums with the same extid. The cue
+    # sheets of the CDs carry "discogs:<id>", so a Discogs id of the NFO is kept: it joins the CD
+    # album of the release. Only an NFO with a MusicBrainz album id and no Discogs id of its own
+    # drops the extid (guessed from the path or the file), and lets the MusicBrainz id group.
+    delete $tags->{ALBUM_EXTID}
+        if $set{MUSICBRAINZ_ALBUM_ID} && !$first->('albumextid') && !$ids->{discogs};
 }
 
 # ---------------------------------------------------------------------------
@@ -885,7 +938,10 @@ sub _takeFirst {
 sub _setExtId {
     my ($class, $tags) = @_;
 
-    return if $tags->{ALBUM_EXTID};
+    if ($tags->{ALBUM_EXTID}) {
+        $tags->{ALBUM_EXTID} = _discogsExtId($tags->{ALBUM_EXTID});
+        return;
+    }
 
     my %byName;
 
@@ -904,7 +960,7 @@ sub _setExtId {
         $value =~ s/^\s+|\s+$//g;
 
         if (length $value) {
-            $tags->{ALBUM_EXTID} = $value;
+            $tags->{ALBUM_EXTID} = _discogsExtId($value);
             return;
         }
     }
